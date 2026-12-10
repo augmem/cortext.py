@@ -1,7 +1,7 @@
 name: Release platform wheels
 
-# PyTorch-style distribution: fat platform wheels live on GitHub Releases,
-# not pypi.org. Clients install with:
+# PyTorch-style distribution: per-platform slim wheels live on GitHub Releases
+# alongside PyPI. Clients install with:
 #   pip install augmem.cortext==X.Y.Z --find-links \
 #     https://github.com/<owner>/<repo>/releases/download/vX.Y.Z/index.html
 
@@ -12,11 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v2.0.0). Empty = package version from pyproject."
+        description: "Release tag to build/publish (e.g. v3.0.0). Empty = package version from pyproject."
         required: false
         default: ""
       cortext_assets_tag:
-        description: "Upstream augmem/cortext assets tag to vendor (default: same as release tag)."
+        description: "Upstream augmem/cortext.cpp assets tag to vendor (default: same as release tag)."
         required: false
         default: ""
 
@@ -61,18 +61,18 @@ jobs:
       - name: Install build tools
         run: python -m pip install -U pip build wheel
 
-      - name: Vendor natives + models from augmem/cortext release
+      - name: Vendor natives + models from augmem/cortext.cpp release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # Natives are not stored in git (GitHub 100 MiB file limit). Always
-          # fetch the multi-arch wheel inputs from the engine release.
+          # Natives and model shards are not stored in Git. Fetch the
+          # multi-arch wheel inputs from the matching cortext.cpp release.
           python3 scripts/vendor_release_assets.py \
             --from-release "${{ steps.ver.outputs.assets_tag }}" \
             --force
           test -f cortext/models/manifest.json
-          for tag in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64 windows-aarch64; do
+          for tag in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64; do
             art="libcortext.so"
             case "$tag" in
               macos-*) art="libcortext.dylib" ;;
@@ -81,7 +81,7 @@ jobs:
             test -f "cortext/native/$tag/$art"
           done
 
-      - name: Build all platform wheels
+      - name: Build all five platform wheels
         run: python3 scripts/build_wheels.py --out dist/wheels
 
       - name: Write GitHub Release indexes (absolute URLs)
@@ -99,11 +99,17 @@ jobs:
       - name: Inventory
         run: |
           python3 - <<'PY'
+          import zipfile
           from pathlib import Path
           wheels = sorted(Path("dist/wheels").glob("*.whl"))
-          assert len(wheels) == 6, wheels
+          assert len(wheels) == 5, wheels
           for w in wheels:
               assert "py3-none-any" not in w.name, w.name
+              assert w.stat().st_size < 100 * 1024 * 1024, (w.name, w.stat().st_size)
+              with zipfile.ZipFile(w) as zf:
+                  names = zf.namelist()
+              assert "cortext/models/manifest.json" in names, w.name
+              assert not any(n.endswith(".gguf") or ".part-" in n for n in names), w.name
               print(f"{w.name} {w.stat().st_size/1024/1024:.1f} MiB")
           assert (Path("dist/wheels") / "index.html").is_file()
           assert (Path("dist/wheels") / "simple" / "augmem-cortext" / "index.html").is_file()
@@ -124,7 +130,7 @@ jobs:
           BODY="$(cat <<EOF
           ## cortext.py ${VERSION}
 
-          Platform wheels (turnkey natives + AIST model chunks) are attached to this release. The slim \`augmem.cortext\` package is published separately to pypi.org.
+          Five slim platform wheels (CMake-built native libraries + \`models/manifest.json\`, no embedded weights) are attached to this release. Verified EmbeddingGemma-2 Q8_0 (\`embeddinggemma-2-Q8_0.gguf\` + \`mmproj-embeddinggemma-2-Q8_0.gguf\`) weights download automatically on first use (or resolve from \`CORTEXT_MODEL_DIR\` / \`CORTEXT_GEMMA2_MODEL_PATH\`).
 
           ### Install
 
@@ -138,7 +144,7 @@ jobs:
 
           Pip selects the matching \`py3-none-<platform>\` wheel for your OS/arch.
 
-          Artifacts: six platform \`.whl\` files, \`index.html\` (find-links), \`install.sh\`, \`INSTALL.md\`, and \`simple-index.tar.gz\` (PEP 503 tree for mirrors / private indexes).
+          Artifacts: five platform \`.whl\` files (\`linux-x86_64\`, \`linux-aarch64\`, \`macos-x86_64\`, \`macos-aarch64\`, \`windows-x86_64\`), \`index.html\` (find-links), \`install.sh\`, \`INSTALL.md\`, and \`simple-index.tar.gz\` (PEP 503 tree for mirrors / private indexes).
           EOF
           )"
 
@@ -147,7 +153,6 @@ jobs:
             gh release edit "$TAG" --repo "$REPO" --notes "$BODY" || true
           else
             echo "Creating release $TAG"
-            # --verify-tag fails if the tag is only local to the workflow ref; create without it as fallback
             gh release create "$TAG" \
               --repo "$REPO" \
               --title "cortext.py ${VERSION}" \

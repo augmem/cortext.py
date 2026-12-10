@@ -1,8 +1,8 @@
-"""Optional maintainer helpers to refresh shipped package assets from a release.
+"""Optional maintainer helpers to refresh package assets from a release.
 
-Runtime does **not** download. Assets ship inside ``cortext/native`` and
-``cortext/models``. Use ``scripts/vendor_release_assets.py`` (or this module)
-when cutting a new binding release.
+Runtime downloads only model weights on first use (never native binaries).
+Use ``scripts/vendor_release_assets.py`` (or this module) in CI or locally
+when building wheels or testing against an engine release tarball.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .assets import PACKAGE_DIR, host_native_present, platform_tag
 
-DEFAULT_RELEASE_TAG = os.environ.get("CORTEXT_RELEASE_TAG", "v2.0.0")
+DEFAULT_RELEASE_TAG = os.environ.get("CORTEXT_RELEASE_TAG", "v3.0.0")
 DEFAULT_RELEASE_REPO = os.environ.get("CORTEXT_RELEASE_REPO", "augmem/cortext.cpp")
 
 
@@ -53,9 +53,25 @@ def _download(url: str, dest: Path) -> None:
 def _normalize_tag(tag: str | None) -> tuple[str, str]:
     raw = tag or DEFAULT_RELEASE_TAG
     if raw.upper() == "LATEST":
-        raise RuntimeError("pin an exact release tag (e.g. v2.0.0); latest is not allowed")
+        raise RuntimeError("pin an exact release tag (e.g. v3.0.0); latest is not allowed")
     t = raw if raw.startswith("v") else f"v{raw}"
     return t, t.lstrip("v")
+
+
+def extract_release_tarball(tgz: Path, dest: Path | None = None) -> Path:
+    """Extract a local ``cortext-assets-<version>.tar.gz`` into ``dest``."""
+    tgz = Path(tgz).expanduser().resolve()
+    if not tgz.is_file():
+        raise RuntimeError(f"release tarball does not exist: {tgz}")
+    dest = (dest or PACKAGE_DIR).expanduser().resolve()
+    _extract_tarball(tgz, dest)
+    if not host_native_present(dest):
+        raise RuntimeError(
+            f"vendored assets at {dest} missing host native for {platform_tag()}"
+        )
+    if not (dest / "models" / "manifest.json").is_file():
+        raise RuntimeError(f"vendored assets at {dest} missing models/manifest.json")
+    return dest
 
 
 def _extract_tarball(tgz: Path, dest: Path) -> None:

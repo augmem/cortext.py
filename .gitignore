@@ -7,10 +7,12 @@ dist/
 build/
 .cortext-assets/
 *.gguf
+*.part-*
+cortext/models/**/chunks/
 
-# Prebuilt shared libraries exceed GitHub's 100 MiB file limit (~140 MiB each
-# with embedded AIST). CI and maintainers vendor them from augmem/cortext
-# releases via scripts/vendor_release_assets.py — not from this git tree.
+# Prebuilt CMake shared libraries and EmbeddingGemma-2 model shards are
+# vendored from augmem/cortext.cpp releases via scripts/vendor_release_assets.py
+# and must NEVER be committed to this git tree.
 cortext/native/**/*.so
 cortext/native/**/*.dylib
 cortext/native/**/*.dll

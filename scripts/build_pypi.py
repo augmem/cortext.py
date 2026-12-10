@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Build the slim ``augmem.cortext`` PyPI distribution.
 
-PyPI wheels contain all six thin v1.3 native libraries and the verified model
-bootstrap code, but omit the 141 MB model chunks that make the turnkey GitHub
-Release wheels exceed PyPI's per-file limit.
+PyPI artifacts consume the five CMake-built v3.0.0 native libraries directly
+from ``cortext/native/<tag>/<artifact>`` (or ``--native-root``) plus
+``cortext/models/manifest.json`` (without the 825 MiB model chunks). Verified
+EmbeddingGemma-2 + ``mmproj`` weights are downloaded on first engine creation.
 
 Example::
 
-    python3 scripts/build_pypi.py \\
-      --native-root /tmp/cortext-thin-v1.3-build
+    python3 scripts/vendor_release_assets.py --from-release v3.0.0 --force
+    python3 scripts/build_pypi.py
 """
 from __future__ import annotations
 
@@ -32,7 +33,6 @@ TARGETS: dict[str, str] = {
     "macos-x86_64": "libcortext.dylib",
     "macos-aarch64": "libcortext.dylib",
     "windows-x86_64": "cortext.dll",
-    "windows-aarch64": "cortext.dll",
 }
 
 
@@ -70,6 +70,19 @@ def copy_python_package(source: Path, destination: Path) -> None:
             shutil.copy2(path, target)
 
 
+def resolve_native_artifact(native_root: Path, tag: str, artifact: str) -> Path:
+    candidates = [
+        native_root / tag / artifact,
+        native_root / "native" / tag / artifact,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(
+        f"missing CMake native for {tag}: checked {', '.join(str(p) for p in candidates)}"
+    )
+
+
 def stage_tree(staging: Path, native_root: Path, version: str) -> list[Path]:
     staging.mkdir(parents=True, exist_ok=True)
     for name in ("pyproject.toml", "README.md", "LICENSE", "MANIFEST.in", ".gitattributes"):
@@ -80,15 +93,20 @@ def stage_tree(staging: Path, native_root: Path, version: str) -> list[Path]:
     copy_python_package(PACKAGE, staging / "cortext")
     copy_python_package(ROOT / "augmem", staging / "augmem")
 
+    # Include authoritative models/manifest.json without 48 MiB chunks
+    models_manifest_src = PACKAGE / "models" / "manifest.json"
+    if not models_manifest_src.is_file():
+        raise SystemExit(f"missing models/manifest.json at {models_manifest_src}")
+    models_destination = staging / "cortext" / "models"
+    models_destination.mkdir(parents=True)
+    shutil.copy2(models_manifest_src, models_destination / "manifest.json")
+    models_manifest = json.loads(models_manifest_src.read_text(encoding="utf-8"))
+
     native_destination = staging / "cortext" / "native"
     native_destination.mkdir(parents=True)
     manifest_targets: list[dict[str, object]] = []
     for tag, artifact in TARGETS.items():
-        source = native_root / tag / "lib" / artifact
-        if artifact == "cortext.dll":
-            source = native_root / tag / "bin" / artifact
-        if not source.is_file():
-            raise SystemExit(f"missing thin native for {tag}: {source}")
+        source = resolve_native_artifact(native_root, tag, artifact)
         destination = native_destination / tag
         destination.mkdir(parents=True)
         target = destination / artifact
@@ -102,36 +120,37 @@ def stage_tree(staging: Path, native_root: Path, version: str) -> list[Path]:
             }
         )
 
+    native_manifest = {
+        "schema": "augmem.cortext.native.v2",
+        "cortext_version": version,
+        "build_system": "cmake",
+        "build_type": "Release",
+        "embedded_model": False,
+        "targets": manifest_targets,
+    }
     (native_destination / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema": "augmem.cortext.native.v1",
-                "cortext_version": version,
-                "optimize": "ReleaseSmall",
-                "embedded_model": False,
-                "targets": manifest_targets,
-            },
-            indent=2,
-        )
-        + "\n",
+        json.dumps(native_manifest, indent=2) + "\n",
         encoding="utf-8",
     )
     (staging / "cortext" / "assets-manifest.json").write_text(
         json.dumps(
             {
-                "schema": "augmem.cortext.pypi_assets.v1",
+                "schema": "augmem.cortext.pypi_assets.v2",
                 "cortext_version": version,
-                "native": {"embedded_model": False, "targets": manifest_targets},
-                "model": {
-                    "source": "https://huggingface.co/augmem/AIST-87M-GGUF",
-                    "download": "first engine creation",
-                    "verification": "pinned sha256 and size",
-                },
-                "li_model": {
-                    "source": "https://github.com/augmem/cortext.cpp/blob/v2.0.0/models/AIST-87M-GGUF/chunks/AIST-87M-LI.gguf.part-000",
-                    "download": "first engine creation, beside the AIST model",
-                    "verification": "pinned sha256 and size",
-                    "override": "CORTEXT_LI_MODEL_PATH",
+                "build_system": "cmake",
+                "native": native_manifest,
+                "models": {
+                    "schema": models_manifest.get("schema", "augmem.cortext.models.v2"),
+                    "model_family": models_manifest.get("model_family", "embeddinggemma-2"),
+                    "source_repo": models_manifest.get(
+                        "source_repo", "ggml-org/embeddinggemma-2-GGUF"
+                    ),
+                    "download": "first engine creation (streaming HTTPS, sha256 + size verified)",
+                    "overrides": [
+                        "CORTEXT_GEMMA2_MODEL_PATH",
+                        "CORTEXT_GEMMA2_MMPROJ_PATH",
+                        "CORTEXT_MODEL_DIR",
+                    ],
                 },
             },
             indent=2,
@@ -181,8 +200,8 @@ def main() -> int:
     parser.add_argument(
         "--native-root",
         type=Path,
-        required=True,
-        help="Root containing <platform>/lib or <platform>/bin thin natives.",
+        default=PACKAGE / "native",
+        help="Root containing <platform>/<artifact> CMake natives (default: cortext/native).",
     )
     parser.add_argument(
         "--out",
