@@ -6,4 +6,3 @@
 *.gguf            binary
 cortext/native/** -text
 cortext/models/** -text
-cortext/models/mdbr-leaf-ir/vocab.txt binary

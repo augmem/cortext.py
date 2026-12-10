@@ -1,18 +1,19 @@
 """Locate Cortext runtime assets shipped **inside this package**.
 
-Turnkey layout (package data)::
+Package data layout::
 
     cortext/
       native/<platform-tag>/libcortext.* | cortext.dll
-      models/manifest.json + AIST chunks + vocab
+      models/manifest.json   (+ optional EmbeddingGemma-2 chunks)
 
 Resolution order:
 
 1. ``CORTEXT_LIBRARY_PATH`` / ``CORTEXT_ASSETS_DIR`` — explicit overrides only
 2. This package directory (``Path(__file__).parent``) — the shipped default
 
-The PyPI wheel ships thin natives and downloads the verified model on first
-use; the GitHub Release wheelhouse additionally ships model chunks.
+Slim wheels ship CMake native libraries plus ``models/manifest.json`` and
+download the verified EmbeddingGemma-2 model + multimodal projector on first
+use (or reassemble local chunks when present under ``models/``).
 
 No sibling trees or system library search are used by the asset locator.
 """
@@ -28,7 +29,6 @@ SUPPORTED_NATIVE_TARGETS = frozenset(
         "linux-x86_64",
         "macos-aarch64",
         "macos-x86_64",
-        "windows-aarch64",
         "windows-x86_64",
     }
 )

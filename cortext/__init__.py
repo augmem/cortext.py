@@ -19,11 +19,15 @@ from .assets import (
     platform_tag as _platform_tag,
 )
 from .model import (
+    MMPROJ_ASSET_NAME as _MMPROJ_ASSET_NAME,
     clear_materialize_cache,
-    li_model_override as _li_model_override,
+    find_model_in_dir as _find_model_in_dir,
     materialize_model,
-    resolve_aist_model,
-    resolve_li_model,
+    mmproj_override as _mmproj_override,
+    model_dir_override as _model_dir_override,
+    model_override as _model_override,
+    resolve_mmproj,
+    resolve_model,
 )
 from .release import DEFAULT_RELEASE_TAG
 
@@ -42,8 +46,8 @@ __all__ = [
     "load_library",
     "materialize_model",
     "package_assets_ready",
-    "resolve_aist_model",
-    "resolve_li_model",
+    "resolve_mmproj",
+    "resolve_model",
     "version",
 ]
 
@@ -75,9 +79,6 @@ class Config:
     sensitivity: float = 0.5
     stability: float = 0.5
     affect_interrupt: bool = True
-    affect_retrieval: bool = True
-    reinforcement_enabled: bool = True
-    sequential_edges_enabled: bool = True
     signal_filter_audio_enabled: bool = True
     signal_filter_image_enabled: bool = True
     signal_filter_text_enabled: bool = False
@@ -96,9 +97,6 @@ class _NativeConfig(ctypes.Structure):
         ("sensitivity", ctypes.c_double),
         ("stability", ctypes.c_double),
         ("affect_interrupt", ctypes.c_int),
-        ("affect_retrieval", ctypes.c_int),
-        ("reinforcement_enabled", ctypes.c_int),
-        ("sequential_edges_enabled", ctypes.c_int),
         ("signal_filter_audio_enabled", ctypes.c_int),
         ("signal_filter_image_enabled", ctypes.c_int),
         ("signal_filter_text_enabled", ctypes.c_int),
@@ -337,11 +335,6 @@ class ObjectStoreProvider:
 _DLL_DIRECTORY_HANDLES: list[Any] = []
 
 
-def _default_aist_model_path(db_path: str = ":memory:") -> str | None:
-    """Resolve model from release assets only — never HF / sibling search."""
-    return resolve_aist_model(db_path)
-
-
 def _load_cdll(path: Path | str) -> ctypes.CDLL:
     library_path = Path(path) if not isinstance(path, str) else Path(path)
     if os.name == "nt" and library_path.parent and hasattr(os, "add_dll_directory"):
@@ -554,9 +547,9 @@ def load_library(path: str | os.PathLike[str] | None = None) -> ctypes.CDLL:
     2. ``CORTEXT_LIBRARY_PATH``
     3. Host native under ``CORTEXT_ASSETS_DIR`` or the package ``native/`` tree
 
-    Turnkey GitHub Release installs include all six platform natives + model
-    chunks. The slim PyPI install includes all six thin natives and downloads
-    the verified model only when an engine is first created.
+    Slim wheels ship CMake native libraries plus ``models/manifest.json`` and
+    download the verified EmbeddingGemma-2 weights on first engine creation (or
+    reassemble local chunks when present).
     """
     if path is not None:
         lib_path = Path(path)
@@ -1108,9 +1101,6 @@ class Cortext:
             native_cfg.sensitivity = config.sensitivity
             native_cfg.stability = config.stability
             native_cfg.affect_interrupt = _bool_to_int(config.affect_interrupt)
-            native_cfg.affect_retrieval = _bool_to_int(config.affect_retrieval)
-            native_cfg.reinforcement_enabled = _bool_to_int(config.reinforcement_enabled)
-            native_cfg.sequential_edges_enabled = _bool_to_int(config.sequential_edges_enabled)
             native_cfg.signal_filter_audio_enabled = _bool_to_int(
                 config.signal_filter_audio_enabled
             )
@@ -1125,25 +1115,55 @@ class Cortext:
         self._object_provider_bridge = (
             _ObjectProviderBridge(object_store) if object_store is not None else None
         )
-        li_override = _li_model_override()
-        if li_override is not None and not li_override.is_file():
+
+        model_env_key = "CORTEXT_GEMMA2_MODEL_PATH"
+        mmproj_env_key = "CORTEXT_GEMMA2_MMPROJ_PATH"
+        model_dir_env_key = "CORTEXT_MODEL_DIR"
+
+        prev_model_env = os.environ.get(model_env_key)
+        prev_mmproj_env = os.environ.get(mmproj_env_key)
+        prev_model_dir_env = os.environ.get(model_dir_env_key)
+
+        explicit_model = _model_override()
+        if explicit_model is not None and not explicit_model.is_file():
+            raise CortextError(f"{model_env_key} does not exist: {explicit_model}")
+        explicit_mmproj = _mmproj_override()
+        if explicit_mmproj is not None and not explicit_mmproj.is_file():
+            raise CortextError(f"{mmproj_env_key} does not exist: {explicit_mmproj}")
+        explicit_model_dir = _model_dir_override()
+        if explicit_model_dir is not None and not explicit_model_dir.is_dir():
             raise CortextError(
-                f"CORTEXT_LI_MODEL_PATH does not exist: {li_override}"
+                f"{model_dir_env_key} does not exist: {explicit_model_dir}"
             )
-        previous_li_env = os.environ.get("CORTEXT_LI_MODEL_PATH")
-        had_model_env = "CORTEXT_AIST_MODEL_PATH" in os.environ
-        previous_model_env = os.environ.get("CORTEXT_AIST_MODEL_PATH")
-        # Stale/missing override: re-resolve from release assets.
-        if had_model_env and previous_model_env:
-            if not Path(previous_model_env).expanduser().is_file():
-                had_model_env = False
-        default_model_path = None if had_model_env else _default_aist_model_path(db_path)
-        if not had_model_env and default_model_path is not None:
-            os.environ["CORTEXT_AIST_MODEL_PATH"] = default_model_path
-        if li_override is not None:
-            # The engine opens the raw variable; hand it the expanded path.
-            os.environ["CORTEXT_LI_MODEL_PATH"] = os.fspath(li_override)
+
+        dir_model = (
+            _find_model_in_dir(explicit_model_dir)
+            if explicit_model is None and explicit_model_dir is not None
+            else None
+        )
+
+        resolved_model_path: str | None = None
+        if explicit_model is None and dir_model is None:
+            resolved_model_path = resolve_model(db_path)
+
         try:
+            if explicit_model is not None:
+                os.environ[model_env_key] = os.fspath(explicit_model)
+            elif dir_model is not None:
+                assert explicit_model_dir is not None
+                os.environ[model_dir_env_key] = os.fspath(explicit_model_dir)
+            elif resolved_model_path is not None:
+                os.environ[model_env_key] = resolved_model_path
+                if explicit_mmproj is None:
+                    sibling_mmproj = (
+                        Path(resolved_model_path).parent / Path(_MMPROJ_ASSET_NAME).name
+                    )
+                    if sibling_mmproj.is_file():
+                        os.environ[mmproj_env_key] = os.fspath(sibling_mmproj)
+
+            if explicit_mmproj is not None:
+                os.environ[mmproj_env_key] = os.fspath(explicit_mmproj)
+
             if self._provider_bridge is not None and self._object_provider_bridge is not None:
                 self._handle = self._lib.cortext_create_with_store_and_object_callbacks(
                     ctypes.byref(native_cfg),
@@ -1173,12 +1193,15 @@ class Cortext:
                     db_path_raw,
                 )
         finally:
-            if not had_model_env:
-                os.environ.pop("CORTEXT_AIST_MODEL_PATH", None)
-            elif previous_model_env is not None:
-                os.environ["CORTEXT_AIST_MODEL_PATH"] = previous_model_env
-            if previous_li_env is not None:
-                os.environ["CORTEXT_LI_MODEL_PATH"] = previous_li_env
+            for key, prev in (
+                (model_env_key, prev_model_env),
+                (mmproj_env_key, prev_mmproj_env),
+                (model_dir_env_key, prev_model_dir_env),
+            ):
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
         if not self._handle:
             _raise_last_error("cortext create failed")
 

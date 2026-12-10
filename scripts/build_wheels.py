@@ -1,29 +1,31 @@
 #!/usr/bin/env python3
-"""Build per-architecture turnkey wheels (PyTorch-style platform tags).
+"""Build per-architecture slim platform wheels (PyTorch-style platform tags).
 
 Each wheel contains:
-  - pure Python binding sources
-  - models/ (AIST chunks + vocab + manifest)
-  - only native/<package-tag>/ for that platform
+  - pure Python binding sources (``cortext`` and ``augmem.cortext``)
+  - ``cortext/models/manifest.json`` (authoritative EmbeddingGemma-2 checksums;
+    pass ``--include-model-chunks`` to also bundle offline 48 MiB shards)
+  - only ``cortext/native/<package-tag>/`` for that platform
 
 Wheel tags (py3-none-<plat>):
 
-  linux-x86_64    → manylinux_2_17_x86_64.manylinux2014_x86_64
-  linux-aarch64   → manylinux_2_17_aarch64.manylinux2014_aarch64
-  macos-x86_64    → macosx_11_0_x86_64
-  macos-aarch64   → macosx_11_0_arm64
-  windows-x86_64  → win_amd64
-  windows-aarch64 → win_arm64
+  linux-x86_64    -> manylinux_2_17_x86_64.manylinux2014_x86_64
+  linux-aarch64   -> manylinux_2_17_aarch64.manylinux2014_aarch64
+  macos-x86_64    -> macosx_11_0_x86_64
+  macos-aarch64   -> macosx_11_0_arm64
+  windows-x86_64  -> win_amd64
 
 Examples:
   python3 scripts/build_wheels.py
   python3 scripts/build_wheels.py --target macos-aarch64
   python3 scripts/build_wheels.py --out dist/wheels
+  python3 scripts/build_wheels.py --include-model-chunks --out dist/offline-wheels
 """
 from __future__ import annotations
 
 import argparse
-import os
+import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -35,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "cortext"
 DEFAULT_OUT = ROOT / "dist" / "wheels"
 
-# package_tag → (artifact name, PEP 427 platform tag)
+# package_tag -> (artifact name, PEP 427 platform tag)
 TARGETS: dict[str, tuple[str, str]] = {
     "linux-x86_64": (
         "libcortext.so",
@@ -57,10 +59,6 @@ TARGETS: dict[str, tuple[str, str]] = {
         "cortext.dll",
         "win_amd64",
     ),
-    "windows-aarch64": (
-        "cortext.dll",
-        "win_arm64",
-    ),
 }
 
 
@@ -77,18 +75,32 @@ def project_version() -> str:
     return m.group(1)
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def require_native(tag: str, artifact: str) -> Path:
     path = PACKAGE / "native" / tag / artifact
     if not path.is_file():
         raise SystemExit(
             f"missing native for {tag}: {path}\n"
-            "Run: python3 scripts/vendor_release_assets.py --from-release v2.0.0"
+            "Run: python3 scripts/vendor_release_assets.py --from-release v3.0.0 --force"
         )
     return path
 
 
-def stage_tree(staging: Path, tag: str, artifact: str) -> None:
-    """Copy package sources + models + single-platform native into staging."""
+def stage_tree(
+    staging: Path,
+    tag: str,
+    artifact: str,
+    *,
+    include_model_chunks: bool = False,
+) -> None:
+    """Copy package sources + model manifest (+ optional chunks) + single native."""
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
@@ -109,22 +121,37 @@ def stage_tree(staging: Path, tag: str, artifact: str) -> None:
             continue
         if path.is_file():
             shutil.copy2(path, pkg_dst / path.name)
-        elif path.is_dir() and path.name not in {"native", "models"}:
+        elif path.is_dir():
             shutil.copytree(
                 path,
                 pkg_dst / path.name,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
 
-    # Models (full — turnkey)
+    # Compatibility namespace package augmem.cortext
+    augmem_src = ROOT / "augmem"
+    if augmem_src.is_dir():
+        shutil.copytree(
+            augmem_src,
+            staging / "augmem",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+
+    # Models: slim manifest only by default; full chunks only if requested
     models_src = PACKAGE / "models"
-    if not (models_src / "manifest.json").is_file():
-        raise SystemExit(f"missing models under {models_src}")
-    shutil.copytree(
-        models_src,
-        pkg_dst / "models",
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
+    manifest_src = models_src / "manifest.json"
+    if not manifest_src.is_file():
+        raise SystemExit(f"missing models/manifest.json under {models_src}")
+    models_dst = pkg_dst / "models"
+    if include_model_chunks:
+        shutil.copytree(
+            models_src,
+            models_dst,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+    else:
+        models_dst.mkdir(parents=True)
+        shutil.copy2(manifest_src, models_dst / "manifest.json")
 
     # Single native
     native_src = require_native(tag, artifact)
@@ -132,18 +159,18 @@ def stage_tree(staging: Path, tag: str, artifact: str) -> None:
     native_dst.mkdir(parents=True)
     shutil.copy2(native_src, native_dst / artifact)
 
-    # Slim native manifest for this wheel only
-    import json
-
+    # Single-target native manifest (augmem.cortext.native.v2 / cmake)
     native_manifest = {
-        "schema": "augmem.cortext.native.v1",
-        "optimize": "ReleaseSmall",
+        "schema": "augmem.cortext.native.v2",
+        "build_system": "cmake",
+        "build_type": "Release",
         "wheel_package_tag": tag,
         "targets": [
             {
                 "package_tag": tag,
                 "artifact": artifact,
                 "size": native_src.stat().st_size,
+                "sha256": sha256_file(native_src),
             }
         ],
     }
@@ -151,18 +178,28 @@ def stage_tree(staging: Path, tag: str, artifact: str) -> None:
         json.dumps(native_manifest, indent=2) + "\n", encoding="utf-8"
     )
 
-    # Restrict package-data in staged pyproject to this layout (already only one native)
-    # Ensure package-data still includes native/** and models/**
     pyproject = (staging / "pyproject.toml").read_text(encoding="utf-8")
     if "native/**/*" not in pyproject:
         raise SystemExit("staged pyproject missing native package-data")
 
 
-def build_one(tag: str, plat_tag: str, artifact: str, out_dir: Path) -> Path:
+def build_one(
+    tag: str,
+    plat_tag: str,
+    artifact: str,
+    out_dir: Path,
+    *,
+    include_model_chunks: bool = False,
+) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"cortext-wheel-{tag}-") as tmp:
         staging = Path(tmp) / "src"
-        stage_tree(staging, tag, artifact)
+        stage_tree(
+            staging,
+            tag,
+            artifact,
+            include_model_chunks=include_model_chunks,
+        )
 
         # Build a pure wheel then retag to platform-specific (py3-none-<plat>).
         build_out = Path(tmp) / "dist"
@@ -183,8 +220,7 @@ def build_one(tag: str, plat_tag: str, artifact: str, out_dir: Path) -> Path:
             raise SystemExit(f"expected one wheel in {build_out}, got {wheels}")
         any_wheel = wheels[0]
 
-        # Retag py3-none-any → py3-none-<platform>
-        # wheel tags rewrites filename in place when --remove is passed.
+        # Retag py3-none-any -> py3-none-<platform>
         run(
             [
                 sys.executable,
@@ -237,6 +273,12 @@ def parse_args() -> argparse.Namespace:
         default="augmem/cortext.py",
         help="GitHub owner/repo for install docs (default augmem/cortext.py).",
     )
+    p.add_argument(
+        "--include-model-chunks",
+        action="store_true",
+        default=False,
+        help="Bundle 48 MiB EmbeddingGemma-2 model chunks for offline wheels (default: slim).",
+    )
     return p.parse_args()
 
 
@@ -261,16 +303,32 @@ def main() -> int:
 
     print(f"version={version}", flush=True)
     print(f"targets={selected}", flush=True)
+    print(f"include_model_chunks={args.include_model_chunks}", flush=True)
     print(f"out={out_dir}", flush=True)
 
     wheels: list[Path] = []
     for tag in selected:
         artifact, plat_tag = TARGETS[tag]
-        wheels.append(build_one(tag, plat_tag, artifact, out_dir))
+        wheels.append(
+            build_one(
+                tag,
+                plat_tag,
+                artifact,
+                out_dir,
+                include_model_chunks=args.include_model_chunks,
+            )
+        )
 
-    # Local relative index + optional absolute GitHub Release index
     index_script = ROOT / "scripts" / "write_wheel_index.py"
-    cmd = [sys.executable, str(index_script), str(out_dir), "--version", version, "--repo", args.repo]
+    cmd = [
+        sys.executable,
+        str(index_script),
+        str(out_dir),
+        "--version",
+        version,
+        "--repo",
+        args.repo,
+    ]
     if args.base_url:
         cmd.extend(["--base-url", args.base_url])
     run(cmd)
@@ -281,7 +339,10 @@ def main() -> int:
         print(f"  pip install augmem.cortext=={version} --find-links {idx}", flush=True)
         print(f"  uv pip install augmem.cortext=={version} --find-links {idx}", flush=True)
     else:
-        print(f"  pip install augmem.cortext=={version} --find-links {out_dir} --no-index", flush=True)
+        print(
+            f"  pip install augmem.cortext=={version} --find-links {out_dir} --no-index",
+            flush=True,
+        )
         print(f"  uv pip install augmem.cortext=={version} --find-links {out_dir}", flush=True)
         print(
             "  # GitHub Releases (after publish):\n"
